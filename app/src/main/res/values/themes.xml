@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Archivpn" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#161422</item>
+        <item name="android:statusBarColor">#161422</item>
+        <item name="android:navigationBarColor">#161422</item>
+    </style>
+</resources>
