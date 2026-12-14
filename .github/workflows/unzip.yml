@@ -8,13 +8,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          unzip -q Archivpn1_3-main-ARCHIVPN-1.zip -d /tmp/x
-          SRC=/tmp/x/Archivpn1.3-main
+          ZIP=$(find . -iname '*.zip' -not -path './.git/*' | head -n 1)
+          if [ -z "$ZIP" ]; then echo "::error::Aucun zip dans le depot"; ls -la; exit 1; fi
+          unzip -q "$ZIP" -d /tmp/x
+          GRADLE=$(find /tmp/x -name settings.gradle.kts | head -n 1)
+          if [ -z "$GRADLE" ]; then echo "::error::Ce zip ne contient pas le projet"; exit 1; fi
+          SRC=$(dirname "$GRADLE")
           cp "$SRC/.github/workflows/build-apk.yml" /tmp/build-apk.yml
           rm -rf "$SRC/.github"
           cp -r "$SRC"/. .
           cp /tmp/build-apk.yml build-apk.yml.txt
-          rm Archivpn1_3-main-ARCHIVPN-1.zip
+          rm "$ZIP"
           git config user.name github-actions
           git config user.email github-actions@github.com
           git add -A
