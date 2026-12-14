@@ -1,0 +1,421 @@
+name: Build Archivpn APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Compiler aussi l'APK release"
+        type: boolean
+        default: false
+
+env:
+  NDK_VERSION: "26.3.11579264"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Installer SDK 34 et NDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Corriger le code Kotlin
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          root = pathlib.Path("app/src/main/java")
+          def rep(name, old, new):
+              for f in root.rglob(name):
+                  t = f.read_text()
+                  if old in t:
+                      f.write_text(t.replace(old, new)); print("OK  ", name, "|", old[:40])
+                  else:
+                      print("MISS", name, "|", old[:40])
+          for f in root.rglob("*.kt"):
+              t = f.read_text()
+              n = t.replace("catch (_: ", "catch (ignored: ")
+              if n != t: f.write_text(n)
+          rep("Screens.kt", "import androidx.compose.runtime.*\n", "import androidx.compose.runtime.*\nimport androidx.compose.runtime.saveable.rememberSaveable\n")
+          rep("Screens.kt", "mutableIntStateOf(0)", "mutableStateOf(0)")
+          rep("AppInstance.kt", ".toInt(16) }", ".toInt(16).toByte() }")
+          rep("SocksServer.kt", "val cn = conn\n", "val cn: Conn = checkNotNull(conn)\n")
+          rep("SocksServer.kt", "runCatching { cn.close() }", "runCatching { cn.close.invoke() }")
+          rep("ShareProxy.kt", "val out = up.getOutputStream()", "val out = up!!.getOutputStream()")
+          rep("ShareProxy.kt", "val u = up\n", "val u: Socket = checkNotNull(up)\n")
+          rep("ConfigCodec.kt", "fun import(", "fun importCfg(")
+          rep("ConfigCodec.kt", "{ import(text, myId) }", "{ importCfg(text, myId) }")
+          rep("MainViewModel.kt", "ConfigCodec.import(", "ConfigCodec.importCfg(")
+          rep("ArchivpnVpnService.kt", 'if (Build.VERSION.SDK_INT >= 33) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)', "stopForeground(STOP_FOREGROUND_REMOVE)")
+          PY
+
+      - name: Ajouter journal, anti-crash et correctifs VPN
+        run: |
+          cat > app/src/main/java/com/archivpn/app/data/AppLog.kt <<'KT'
+          package com.archivpn.app.data
+
+          import android.content.Context
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** Journal persistant (fichier) + affiché dans l'onglet Logs. Conserve aussi les crashs. */
+          object AppLog {
+              val lines = MutableStateFlow<List<String>>(emptyList())
+              private var file: File? = null
+              private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+              fun init(c: Context) {
+                  val f = File(c.filesDir, "archivpn.log")
+                  file = f
+                  val old = runCatching { f.readLines().takeLast(400) }.getOrDefault(emptyList())
+                  runCatching { f.writeText(old.joinToString("\n") + if (old.isEmpty()) "" else "\n") }
+                  lines.value = old
+              }
+
+              @Synchronized
+              fun add(msg: String) {
+                  val l = fmt.format(Date()) + "  " + msg
+                  lines.value = (lines.value + l).takeLast(400)
+                  runCatching { file?.appendText(l + "\n") }
+              }
+
+              fun clear() {
+                  lines.value = emptyList()
+                  runCatching { file?.writeText("") }
+              }
+
+              fun text(): String = lines.value.joinToString("\n")
+          }
+          KT
+          cat > app/src/main/java/com/archivpn/app/ArchivpnApp.kt <<'KT'
+          package com.archivpn.app
+
+          import android.app.ActivityManager
+          import android.app.Application
+          import android.os.Build
+          import com.archivpn.app.data.AppInstance
+          import com.archivpn.app.data.AppLog
+          import com.archivpn.app.data.Stats
+
+          class ArchivpnApp : Application() {
+              override fun onCreate() {
+                  super.onCreate()
+                  AppLog.init(this)
+                  val prev = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      AppLog.add("CRASH (" + t.name + "): " + android.util.Log.getStackTraceString(e).take(1800))
+                      prev?.uncaughtException(t, e)
+                  }
+                  AppInstance.init(this)
+                  Stats.init(this)
+                  logLastExitIfCrash()
+                  AppLog.add("Archivpn demarre (Android API " + Build.VERSION.SDK_INT + ")")
+              }
+
+              private fun logLastExitIfCrash() {
+                  if (Build.VERSION.SDK_INT < 30) {
+                      AppLog.add("Diagnostic crash natif indisponible (Android < 11)")
+                      return
+                  }
+                  try {
+                      val am = getSystemService(ActivityManager::class.java)
+                      val prefs = getSharedPreferences("archivpn_crash", MODE_PRIVATE)
+                      val lastSeen = prefs.getLong("last_ts", 0L)
+                      var newest = lastSeen
+                      val reasons = am.getHistoricalProcessExitReasons(packageName, 0, 10)
+                      AppLog.add("Diagnostic: " + reasons.size + " raison(s) d'arret connues, lastSeen=" + lastSeen)
+                      for (r in reasons) {
+                          if (r.timestamp > newest) newest = r.timestamp
+                          if (r.timestamp <= lastSeen) continue
+                          AppLog.add("=== Arret precedent: reason=" + r.reason + " status=" + r.status + " desc=" + r.description + " ===")
+                          runCatching {
+                              r.traceInputStream?.bufferedReader()?.use { br ->
+                                  br.readText().lineSequence().take(60).forEach { AppLog.add(it) }
+                              }
+                          }
+                      }
+                      if (newest > lastSeen) prefs.edit().putLong("last_ts", newest).apply()
+                  } catch (e: Throwable) {
+                      AppLog.add("Diagnostic crash natif: " + e.javaClass.simpleName + " " + e.message)
+                  }
+              }
+          }
+          KT
+          cat > app/src/main/java/com/archivpn/app/ui/LogScreen.kt <<'KT'
+          package com.archivpn.app.ui
+
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.collectAsState
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import com.archivpn.app.data.AppLog
+
+          @Composable
+          fun LogScreen() {
+              val ctx = LocalContext.current
+              val lines by AppLog.lines.collectAsState()
+              Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Text("Journal", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Neon)
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Button(onClick = {
+                          val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("archivpn-log", AppLog.text()))
+                      }) { Text("Copier") }
+                      OutlinedButton(onClick = { AppLog.clear() }) { Text("Effacer") }
+                  }
+                  if (lines.isEmpty()) Text("Aucun message.", color = Color.Gray)
+                  LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                      items(lines.asReversed()) { l ->
+                          Text(l, fontSize = 11.sp, color = Color.LightGray, fontFamily = FontFamily.Monospace)
+                      }
+                  }
+              }
+          }
+          KT
+          cat > app/src/main/java/com/archivpn/app/vpn/ArchivpnVpnService.kt <<'KT'
+          package com.archivpn.app.vpn
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.net.VpnService
+          import android.os.Build
+          import android.os.ParcelFileDescriptor
+          import com.archivpn.app.MainActivity
+          import com.archivpn.app.data.AppLog
+          import com.archivpn.app.data.ProfileStore
+          import com.archivpn.app.data.Stats
+          import com.archivpn.app.tunnel.Tunnel
+          import hev.htproxy.TProxyService
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import java.io.File
+
+          enum class VpnState { IDLE, CONNECTING, CONNECTED, ERROR }
+
+          object VpnStatus {
+              val state = MutableStateFlow(VpnState.IDLE)
+              val message = MutableStateFlow("")
+          }
+
+          /** Erreur inutile a retenter (profil absent, composant natif manquant). */
+          class FatalConfigException(msg: String) : Exception(msg)
+
+          class ArchivpnVpnService : VpnService() {
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+              private var tun: ParcelFileDescriptor? = null
+              private var tunnel: Tunnel? = null
+              private var statsJob: Job? = null
+              private var starting: Job? = null
+              private var tproxyStarted = false
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  AppLog.add("Service VPN: action=" + intent?.action)
+                  when (intent?.action) {
+                      ACTION_STOP -> {
+                          starting?.cancel()
+                          teardown("Deconnecte", VpnState.IDLE)
+                          stopSelf()
+                      }
+                      ACTION_START -> {
+                          val id = intent.getStringExtra(EXTRA_PROFILE) ?: return START_NOT_STICKY
+                          foreground("Connexion...")
+                          starting?.cancel()
+                          starting = scope.launch { connectWithRetries(id) }
+                      }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun describe(e: Throwable): String {
+                  val cause = e.cause?.let { " / cause: " + it.javaClass.simpleName + ": " + it.message } ?: ""
+                  return e.javaClass.simpleName + ": " + e.message + cause
+              }
+
+              private suspend fun connectWithRetries(profileId: String) {
+                  VpnStatus.state.value = VpnState.CONNECTING
+                  var lastError = ""
+                  var tried = 0
+                  for (attempt in 1..MAX_ATTEMPTS) {
+                      currentCoroutineContext().ensureActive()
+                      tried = attempt
+                      VpnStatus.message.value = "Tentative " + attempt + "/" + MAX_ATTEMPTS + "..."
+                      AppLog.add("=== Tentative " + attempt + "/" + MAX_ATTEMPTS + " ===")
+                      try {
+                          connectOnce(profileId)
+                          AppLog.add("CONNECTE (tentative " + attempt + "/" + MAX_ATTEMPTS + ")")
+                          return
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: FatalConfigException) {
+                          lastError = describe(e)
+                          AppLog.add("Erreur de configuration, inutile de reessayer: " + lastError)
+                          cleanupAttempt()
+                          break
+                      } catch (e: Throwable) {
+                          lastError = describe(e)
+                          AppLog.add("Echec tentative " + attempt + "/" + MAX_ATTEMPTS + ": " + lastError)
+                          cleanupAttempt()
+                          if (attempt < MAX_ATTEMPTS) {
+                              AppLog.add("Nouvelle tentative dans 2 s...")
+                              delay(2000)
+                          }
+                      }
+                  }
+                  val finalMsg = "ECHEC FINAL apres " + tried + " tentative(s). Derniere erreur: " + lastError
+                  AppLog.add(finalMsg)
+                  teardown("Echec apres " + tried + " tentative(s) : " + lastError, VpnState.ERROR)
+                  stopSelf()
+              }
+
+              private fun connectOnce(profileId: String) {
+                  val profile = ProfileStore.get(profileId) ?: throw FatalConfigException("Profil introuvable")
+                  AppLog.add("Profil: " + profile.name + " (" + profile.protocol.label + ")")
+                  val libs = File(applicationInfo.nativeLibraryDir).list()?.sorted()?.joinToString(", ") ?: "?"
+                  AppLog.add("Libs natives: " + libs)
+                  if (!libs.contains("hev-socks5-tunnel"))
+                      throw FatalConfigException("libhev-socks5-tunnel.so absente de l'APK (tun2socks non compile)")
+
+                  AppLog.add("Etape 1/3: ouverture du tunnel " + profile.protocol.label)
+                  val t = Tunnel.create(this, profile)
+                  tunnel = t
+                  t.start()
+                  AppLog.add("Etape 1/3 OK: SOCKS5 pret sur 127.0.0.1:" + Tunnel.SOCKS_PORT)
+
+                  AppLog.add("Etape 2/3: creation de l'interface VPN")
+                  val fd = Builder()
+                      .setSession("ARCHIVPN").setMtu(1500)
+                      .addAddress("198.18.0.1", 32).addRoute("0.0.0.0", 0)
+                      .addAddress("fd00:a:1::1", 128).addRoute("::", 0)
+                      .addDnsServer("198.18.0.2")
+                      .also { runCatching { it.addDisallowedApplication(packageName) } }
+                      .establish() ?: throw IllegalStateException("Permission VPN refusee")
+                  tun = fd
+                  AppLog.add("Etape 2/3 OK: interface TUN etablie")
+
+                  val cfg = File(filesDir, "hev.yml")
+                  cfg.writeText(
+                      """
+                      tunnel:
+                        mtu: 1500
+                      socks5:
+                        port: ${Tunnel.SOCKS_PORT}
+                        address: 127.0.0.1
+                        udp: 'tcp'
+                      mapdns:
+                        address: 198.18.0.2
+                        port: 53
+                        network: 100.64.0.0
+                        netmask: 255.192.0.0
+                        cache-size: 10000
+                      """.trimIndent()
+                  )
+                  AppLog.add("Etape 3/3: demarrage de tun2socks")
+                  TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)
+                  tproxyStarted = true
+                  AppLog.add("Etape 3/3 OK: tun2socks demarre")
+
+                  Stats.startSession()
+                  startStats()
+                  VpnStatus.message.value = ""
+                  VpnStatus.state.value = VpnState.CONNECTED
+                  foreground("Connecte : " + profile.name)
+              }
+
+              private fun startStats() {
+                  statsJob?.cancel()
+                  statsJob = scope.launch {
+                      var lu = 0L; var ld = 0L; var first = true
+                      while (isActive) {
+                          delay(1000)
+                          val s = runCatching { TProxyService.TProxyGetStats() }.getOrNull() ?: continue
+                          if (s.size < 4) continue
+                          val up = s[1]; val down = s[3]
+                          if (first) { lu = up; ld = down; first = false }
+                          Stats.add(up - lu, down - ld); lu = up; ld = down
+                      }
+                  }
+              }
+
+              private fun cleanupAttempt() {
+                  statsJob?.cancel()
+                  if (tproxyStarted) {
+                      runCatching { TProxyService.TProxyStopService() }
+                      tproxyStarted = false
+                  }
+                  runCatching { tun?.close() }; tun = null
+                  runCatching { tunnel?.stop() }; tunnel = null
+              }
+
+              private fun teardown(msg: String, st: VpnState) {
+                  AppLog.add("Arret: " + msg)
+                  cleanupAttempt()
+                  com.archivpn.app.share.ShareProxy.stop()
+                  VpnStatus.message.value = msg
+                  VpnStatus.state.value = st
+                  runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+              }
+
+              override fun onRevoke() { teardown("VPN revoque", VpnState.IDLE); stopSelf() }
+              override fun onDestroy() { scope.cancel(); super.onDestroy() }
+
+              private fun foreground(text: String) {
+                  try {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(NotificationChannel("vpn", "ARCHIVPN", NotificationManager.IMPORTANCE_LOW))
+                      val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                      val n = Notification.Builder(this, "vpn").setContentTitle("ARCHIVPN").setContentText(text)
+                          .setSmallIcon(android.R.drawable.ic_lock_lock).setContentIntent(pi).setOngoing(true).build()
+                      if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                      else startForeground(1, n)
+                  } catch (e: Exception) {
+                      AppLog.add("Notification: " + e.javaClass.simpleName + " " + e.message)
+                  }
+              }
+
+              companion object {
+                  const val ACTION_START = "com.archivpn.START"
+                  const val ACTION_STOP = "com.archivpn.STOP"
+                  const val EXTRA_PROFILE = "profile_id"
+                  const val MAX_ATTEMPTS = 10
+              }
