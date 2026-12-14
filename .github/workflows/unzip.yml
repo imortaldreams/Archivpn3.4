@@ -8,10 +8,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          unzip -q Archivpn1_3-main-ARCHIVPN-1.zip
-          rm -rf Archivpn1.3-main/.github
-          cp -a Archivpn1.3-main/. .
-          rm -rf Archivpn1.3-main Archivpn1_3-main-ARCHIVPN-1.zip
+          unzip -q Archivpn1_3-main-ARCHIVPN-1.zip -d /tmp/x
+          SRC=/tmp/x/Archivpn1.3-main
+          cp "$SRC/.github/workflows/build-apk.yml" /tmp/build-apk.yml
+          rm -rf "$SRC/.github"
+          cp -r "$SRC"/. .
+          cp /tmp/build-apk.yml build-apk.yml.txt
+          rm Archivpn1_3-main-ARCHIVPN-1.zip
           git config user.name github-actions
           git config user.email github-actions@github.com
           git add -A
